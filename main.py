@@ -32,6 +32,12 @@ log = logging.getLogger(__name__)
 logging.getLogger("pymax").setLevel(
     getattr(logging, loglevel_pymax, logging.WARNING)
 )
+
+level = getattr(logging, loglevel_pymax, logging.WARNING)
+print(f"loglevel_pymax (raw) = {loglevel_pymax!r}")
+print(f"level (int) = {level}")
+print(f"level (name) = {logging.getLevelName(level)}")
+
 logging.getLogger("aiogram").setLevel(logging.INFO)
 if TG_PROXY != '':
     logging.getLogger("aiogram.dispatcher").setLevel(logging.CRITICAL)
