@@ -12,7 +12,7 @@ import os
 from aiogram import Bot
 from aiogram.exceptions import TelegramNetworkError, TelegramAPIError
 
-from config import TG_BOT_TOKEN, TG_PROXY, HANDLE_SIGNALS
+from config import TG_BOT_TOKEN, TG_PROXY, HANDLE_SIGNALS, loglevel_pymax
 from database import db
 from bridge.manager import manager
 from telegram import create_bot
@@ -28,7 +28,10 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # Отключаем лишние логи pymax
-logging.getLogger("pymax").setLevel(logging.WARNING)
+# logging.getLogger("pymax").setLevel(logging.WARNING)
+logging.getLogger("pymax").setLevel(
+    getattr(logging, loglevel_pymax, logging.WARNING)
+)
 logging.getLogger("aiogram").setLevel(logging.INFO)
 if TG_PROXY != '':
     logging.getLogger("aiogram.dispatcher").setLevel(logging.CRITICAL)

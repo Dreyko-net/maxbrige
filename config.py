@@ -57,6 +57,9 @@ FILES_URL_BASE: str = os.getenv("FILES_URL_BASE", "")
 # Срок хранения файлов на диске (дней).
 FILES_MAX_AGE_DAYS: int = int(os.getenv("FILES_MAX_AGE_DAYS", "7"))
 
+# ── Настройки уровня логирования ──────────────────────────────────────────────
+loglevel_pymax: str = os.getenv("loglevel_pymax", "WARNING").upper()
+
 # ── Служебная тема ────────────────────────────────────────────────────────────
 CONTROL_TOPIC_NAME: str = "⚙️ Управление"
 
