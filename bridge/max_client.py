@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from pymax import Client, Message, ExtraConfig
+from pymax.types.domain.message import ForwardLink
 from pymax.api.session.enums import DeviceType
 
 from bridge.queue import BridgeEvent, max_to_tg_queue
@@ -40,6 +41,7 @@ class MaxUserClient:
         self.me                  = None
         self._ready              = asyncio.Event()
         self._on_session_revoked = None
+        self._seen_msg_keys: set[tuple[str, str]] = set()
 
     def _build_client(self) -> Client:
         Path(self.session_path).mkdir(parents=True, exist_ok=True)
@@ -143,23 +145,29 @@ class MaxUserClient:
                     return  # пропускаем системные/некорректные сообщения
                 max_sender_id = str(getattr(msg, "sender", "") or "")
                 timestamp = getattr(msg, "timestamp", None) or int(time.time() * 1000)
+                # метка для raw-фоллбэка (Проблема 2 (07.12.2026)): on_message отработал -> raw-обработчик
+                # пропустит это сообщение. Если PyMax упадёт на валидации, on_message не
+                # вызовется, ключа не будет — и raw-обработчик отправит текстовый фоллбэк.
+                self._seen_msg_keys.add((chat_id, msg_id))
+                if len(self._seen_msg_keys) > 5000:
+                    self._seen_msg_keys.clear()
 
                 # ── Пересланные сообщения ──
+                # В PyMax >= 2.x поле link — типизированное (ForwardLink | ReplyLink | None),
+                # поэтому читаем msg.link, а не model_extra. Текст и вложения пересылки
+                # лежат внутри link.message (объект Message); медиа качаем по ИСХОДНЫМ
+                # chat_id/msg_id (link.chat_id, link.message.id), а не по текущему чату.
                 fwd_source = None
                 fwd_msg = None
-                fwd_link = None
                 is_forwarded = False
-                if hasattr(msg, "model_extra"):
-                    link = msg.model_extra.get("link")
-                    if isinstance(link, dict) and link.get("type") == "FORWARD":
-                        fwd_link = link
-                        fwd_msg = link.get("message", {})
-                        fwd_text = fwd_msg.get("text", "") or ""
-                        fwd_source = link.get("chatName") or fwd_msg.get("chatName", "")
-                        if fwd_text or fwd_msg.get("attaches"):
-                            text = fwd_text
-
-                        is_forwarded = True
+                link = getattr(msg, "link", None)
+                if isinstance(link, ForwardLink):
+                    fwd_msg = link.message
+                    fwd_text = getattr(fwd_msg, "text", "") or ""
+                    fwd_source = getattr(link, "chat_name", None) or getattr(link, "chat_link", None)
+                    if fwd_text or getattr(fwd_msg, "attaches", None):
+                        text = fwd_text
+                    is_forwarded = True
 
                 # ── Текст с пометкой о пересылке ──
                 fwd_prefix = ""
@@ -172,52 +180,35 @@ class MaxUserClient:
                 album_items = []   # photo/video → send_media_group
                 other_items = []   # file/voice/audio/sticker → по одному
 
-                if is_forwarded and fwd_msg and fwd_msg.get("attaches"):
-                    # Пересылка: вложения — сырые dict из model_extra
-                    for attach in fwd_msg["attaches"]:
-                        _type = (attach.get("_type") or "").upper()
-                        m_type = {
-                            "PHOTO": "photo", "VIDEO": "video", "FILE": "document",
-                            "VOICE": "voice", "AUDIO": "audio", "STICKER": "sticker",
-                        }.get(_type)
-                        if not m_type:
-                            log.warning("[user=%s] attach with unknown _type=%s, skipping",
-                                        self.tg_user_id, _type)
-                            continue
-
-                        media_bytes, media_name = await self._download_fwd_media(
-                            attach, fwd_msg, fwd_link, chat_id, msg_id)
-
-                        if m_type in ("photo", "video"):
-                            if media_bytes:
-                                album_items.append({
-                                    "bytes": media_bytes,
-                                    "filename": media_name or (
-                                        "photo.jpg" if m_type == "photo" else "video.mp4"),
-                                    "type": m_type,
-                                })
-                        else:
-                            other_items.append((m_type, media_bytes, media_name))
-
+                # Источник вложений и координаты для скачивания:
+                #  - пересылка: вложения внутри link.message, качаем по ИСХОДНЫМ chat_id/msg_id
+                #  - обычное:   вложения в самом msg, качаем по текущим chat_id/msg_id
+                if is_forwarded and fwd_msg is not None:
+                    src_msg   = fwd_msg
+                    dl_chat   = str(getattr(link, "chat_id", "") or chat_id)
+                    dl_msg_id = str(getattr(fwd_msg, "id", "") or msg_id)
                 else:
-                    # Обычное сообщение: вложения — pymax объекты
-                    from telegram.sender import extract_all_attachments
-                    all_attaches = extract_all_attachments(msg)
-                    for att_info in all_attaches:
-                        m_type = att_info["type"]
-                        if m_type in ("share", "contact", "call"):
-                            continue
-                        media_bytes, media_name = await self._download_by_info(
-                            att_info, chat_id, msg_id)
-                        if m_type in ("photo", "video"):
-                            if media_bytes:
-                                album_items.append({
-                                    "bytes": media_bytes,
-                                    "filename": media_name or att_info.get("filename", f"{m_type}.bin"),
-                                    "type": m_type,
-                                })
-                        else:
-                            other_items.append((m_type, media_bytes, media_name))
+                    src_msg   = msg
+                    dl_chat   = chat_id
+                    dl_msg_id = msg_id
+
+                from telegram.sender import extract_all_attachments
+                all_attaches = extract_all_attachments(src_msg)
+                for att_info in all_attaches:
+                    m_type = att_info["type"]
+                    if m_type in ("share", "contact", "call"):
+                        continue
+                    media_bytes, media_name = await self._download_by_info(
+                        att_info, dl_chat, dl_msg_id)
+                    if m_type in ("photo", "video"):
+                        if media_bytes:
+                            album_items.append({
+                                "bytes": media_bytes,
+                                "filename": media_name or att_info.get("filename", f"{m_type}.bin"),
+                                "type": m_type,
+                            })
+                    else:
+                        other_items.append((m_type, media_bytes, media_name))
 
                 # ── Диспетчеризация событий ──
                 any_sent = False
@@ -270,6 +261,58 @@ class MaxUserClient:
                     await max_to_tg_queue.put(event)
             except Exception as e:
                 log.error("[user=%s] handle_message error: %s", self.tg_user_id, e)
+
+        @client.on_raw()
+        async def handle_raw(frame, _client: Client) -> None:
+            """Фоллбэк для пересылок, не дошедших до on_message (PyMax validation gate).
+
+            resolve_message глушит ValidationError на DEBUG и возвращает None -> такое
+            сообщение не попадает в on_message. Но dispatch() в finally всегда эмитит
+            EventType.RAW, поэтому здесь виден сырой фрейм. Если on_message уже отработал
+            (ключ в _seen_msg_keys) — пропускаем, иначе отправляем хотя бы текст пересылки.
+            """
+            try:
+                payload = getattr(frame, "payload", None)
+                if not isinstance(payload, dict):
+                    return
+                # payload NOTIF_MESSAGE — конверт {chatId, message: {...}, ...}
+                msg_payload = payload.get("message")
+                if not isinstance(msg_payload, dict):
+                    msg_payload = payload
+                link = msg_payload.get("link")
+                if not isinstance(link, dict) or link.get("type") != "FORWARD":
+                    return
+                chat_id = str(payload.get("chatId") or msg_payload.get("chatId") or "")
+                msg_id  = str(msg_payload.get("id") or "")
+                if not chat_id or chat_id == "0":
+                    return
+                if (chat_id, msg_id) in self._seen_msg_keys:
+                    return  # уже обработано в on_message — не дублируем
+                fwd = link.get("message") if isinstance(link.get("message"), dict) else {}
+                fwd_text = (fwd.get("text") or "")
+                fwd_source = link.get("chatName") or (fwd.get("chatName") if isinstance(fwd, dict) else "")
+                prefix = f"↩️ Переслано из «{fwd_source}»\n" if fwd_source else ""
+                first_text = prefix + fwd_text if (prefix and fwd_text) else (prefix or fwd_text)
+                if not first_text:
+                    log.warning("[user=%s] RAW forward without text/media: chat=%s msg=%s",
+                                self.tg_user_id, chat_id, msg_id)
+                    return
+                log.warning(
+                    "[user=%s] RAW forward recovered (not delivered to on_message): "
+                    "chat=%s msg=%s text=%r",
+                    self.tg_user_id, chat_id, msg_id, first_text[:80],
+                )
+                await max_to_tg_queue.put(BridgeEvent(
+                    direction="max_to_tg",
+                    tg_user_id=self.tg_user_id,
+                    max_chat_id=chat_id,
+                    max_sender_id="",
+                    text=first_text,
+                    timestamp=int(time.time() * 1000),
+                    max_msg_id=msg_id,
+                ))
+            except Exception as e:
+                log.debug("[user=%s] handle_raw error: %s", self.tg_user_id, e)
     
     async def _download_by_info(self, attach_info: dict, chat_id: str, msg_id: str) -> tuple[bytes | None, str | None]:
         """Скачивает медиа по информации из extract_single_attach.
@@ -339,7 +382,8 @@ class MaxUserClient:
 
         log.warning("[user=%s] no download method for type=%s", self.tg_user_id, atype)
         return None, None
-    
+
+    #Метод больше не вызывается (вроде), перепроверить и удалить в будущем
     async def _download_fwd_media(self, attach: dict, fwd_msg: dict, fwd_link: dict, current_chat_id: str, current_msg_id: str) -> tuple[bytes | None, str | None]:
         """Скачивает медиа из пересланного сообщения (сырой dict из model_extra).
 
@@ -485,6 +529,12 @@ class MaxUserClient:
             if key.upper().startswith("MP4") and isinstance(raw[key], str) and raw[key]:
                 log.info("[user=%s] using %s url", self.tg_user_id, key)
                 return raw[key]
+
+        # 2) url — прямая строка (приоритет выше, чем список доменов)
+        url_val = raw.get("url")
+        if isinstance(url_val, str) and url_val:
+            log.info("[user=%s] using url string", self.tg_user_id)
+            return url_val
 
         # 3) url — список доменов, склеиваем с токеном из другого ключа
         if isinstance(url_val, list) and url_val:
