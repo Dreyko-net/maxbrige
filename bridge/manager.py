@@ -24,6 +24,7 @@ from bridge.sync_worker import SyncWorker
 
 if TYPE_CHECKING:
     from aiogram import Bot
+    from database import Chat
 
 log = logging.getLogger(__name__)
 
@@ -555,8 +556,6 @@ class BridgeManager:
             saved_path.write_bytes(data)
             size_mb = len(data) / (1024 * 1024)
             log.info("Large file saved: %s (%.1f MB)", saved_path, size_mb)
-        except TopicNotFoundError:
-            raise
         except Exception as e:
             log.error("Failed to save large file: %s", e)
             # Фоллбэк — текстовое сообщение
